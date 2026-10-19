@@ -83,6 +83,26 @@ class ResPartner(models.Model):
                     vals
                 )
 
+    @api.model
+    def _reconcile_zfmd_customer_codes(self):
+        """升级时补齐已有台账，冲突编码沿用最近修改记录的取值规则。"""
+        names = set()
+        for model_name, name_field in (
+            ("res.partner", "name"),
+            ("zfmd.contract", "partner_id.name"),
+            ("zfmd.project.management", "customer_name"),
+            ("zfmd.receivable.plan", "customer_name"),
+            ("zfmd.payment.record", "payer_name"),
+        ):
+            model = self.env[model_name].sudo().with_context(include_deleted=False, active_test=True)
+            if model_name == "res.partner":
+                model = model.with_context(active_test=False)
+            records = model.search([("customer_code", "!=", False)])
+            names.update(name for name in records.mapped(name_field) if name)
+        for name in sorted(names):
+            self._sync_zfmd_customer_code(name)
+        return len(names)
+
     @api.onchange("name")
     def _onchange_zfmd_customer_name(self):
         for partner in self:

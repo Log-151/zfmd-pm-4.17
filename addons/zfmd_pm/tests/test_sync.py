@@ -1360,3 +1360,49 @@ class TestZfmdSync(TransactionCase):
         deleted.action_restore()
         self.assertEqual(deleted.actual_arrival_date, active.actual_arrival_date)
         self.assertEqual(active.actual_arrival_date, fields.Date.from_string("2026-10-01"))
+
+    def test_customer_code_upgrade_reconciles_existing_ledgers(self):
+        partner = (
+            self.env["res.partner"].with_context(skip_customer_code_sync=True).create({"name": "历史同名客户补齐测试"})
+        )
+        duplicate = self.env["res.partner"].with_context(skip_customer_code_sync=True).create({"name": partner.name})
+        common = {**self._contract_required_vals(), "partner_id": partner.id, "site_id": self.site.id}
+        contracts = (
+            self.env["zfmd.contract"]
+            .with_context(skip_customer_code_sync=True)
+            .create(
+                [
+                    {**common, "name": "ZFMD/SD-88661-SH"},
+                    {**common, "name": "ZFMD/SD-88662-SH", "customer_code": "258"},
+                ]
+            )
+        )
+        payment = (
+            self.env["zfmd.payment.record"]
+            .with_context(skip_customer_code_sync=True)
+            .create({"payer_name": partner.name})
+        )
+        receivable = (
+            self.env["zfmd.receivable.plan"]
+            .with_context(skip_customer_code_sync=True)
+            .create({"customer_name": partner.name})
+        )
+        deleted = (
+            self.env["zfmd.payment.record"]
+            .with_context(skip_customer_code_sync=True)
+            .create({"payer_name": partner.name})
+        )
+        deleted.unlink()
+        self.assertFalse(contracts[0].customer_code)
+        self.assertFalse(partner.customer_code)
+        before = {record: record.entry_state for record in contracts}
+        self.env["res.partner"]._reconcile_zfmd_customer_codes()
+        for record in (*contracts, partner, duplicate, payment, receivable):
+            self.assertEqual(record.customer_code, "258")
+        self.assertFalse(deleted.customer_code)
+        for record, state in before.items():
+            self.assertEqual(record.entry_state, state)
+        self.assertEqual(self.partner.customer_code, "C-001")
+        dates = contracts.mapped("write_date")
+        self.env["res.partner"]._reconcile_zfmd_customer_codes()
+        self.assertEqual(contracts.mapped("write_date"), dates)
