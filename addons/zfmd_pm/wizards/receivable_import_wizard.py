@@ -140,6 +140,7 @@ class ZfmdReceivableImportWizard(models.TransientModel, ZfmdImportUtilityMixin):
         )
 
         vals = {
+            "customer_code": self._header_value(row, "客户编码") or False,
             "display_order": row.get("_row_number") or 0,
             "contract_id": contract.id if contract else False,
             "source_contract_no": contract.name if contract else contract_no,
@@ -181,6 +182,11 @@ class ZfmdReceivableImportWizard(models.TransientModel, ZfmdImportUtilityMixin):
             "import_source_hash": self._source_file_hash(),
             "import_source_row": row.get("_row_number") or 0,
         }
+        for name in ("actual_arrival_date", "actual_acceptance_date"):
+            if not vals.get(name):
+                vals.pop(name, None)
+                if not vals.get(f"{name}_text"):
+                    vals.pop(f"{name}_text", None)
         return vals, False
 
     def _upsert_receivable(self, vals):

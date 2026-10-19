@@ -1,3 +1,5 @@
+import re
+
 from odoo import api, fields, models
 
 
@@ -6,6 +8,7 @@ class ZfmdReceivablePlan(models.Model):
     _description = "应收计划"
     _inherit = [
         "mail.thread",
+        "zfmd.customer.code.mixin",
         "zfmd.soft.delete.mixin",
         "zfmd.entry.confirmation.mixin",
     ]
@@ -149,16 +152,24 @@ class ZfmdReceivablePlan(models.Model):
             "contract_amount": contract.amount_total or 0.0,
         }
 
+    @api.onchange("customer_name")
+    def _onchange_customer_name(self):
+        self._onchange_customer_name_code()
+
     @api.onchange("contract_id")
     def _onchange_contract_id(self):
         for record in self:
             if record.contract_id:
                 for key, value in record._prepare_contract_sync_vals(record.contract_id).items():
                     setattr(record, key, value)
+                record._onchange_customer_name_code()
 
     @api.onchange("site_name")
     def _onchange_site_name(self):
         for record in self:
+            if record.contract_id:
+                record._onchange_contract_id()
+                continue
             site_name = (record.site_name or "").strip()
             if not site_name:
                 continue
@@ -256,6 +267,81 @@ class ZfmdReceivablePlan(models.Model):
             else:
                 record.state = "draft"
 
+    @api.model
+    def _normalize_milestone_contract_no(self, number):
+        number = (number or "").strip()
+        if re.fullmatch(r"\d{5}(?:-\d+)*", number):
+            return self.env["zfmd.contract"]._normalize_contract_name(number)
+        return number
+
+    def _milestone_siblings(self):
+        self.ensure_one()
+        number = self._normalize_milestone_contract_no(self.contract_id.name or self.source_contract_no)
+        if not number or self.is_deleted:
+            return self.browse()
+        contract_model = self.env["zfmd.contract"]
+        aliases = {number}
+        key = contract_model._extract_contract_key(number)
+        if contract_model._normalize_contract_name(key) == number:
+            aliases.add(key)
+        return (
+            self.sudo()
+            .with_context(include_deleted=False)
+            .search(
+                [
+                    "|",
+                    ("contract_id.name", "=", number),
+                    "&",
+                    ("contract_id", "=", False),
+                    ("source_contract_no", "in", list(aliases)),
+                ]
+            )
+        )
+
+    @api.onchange("contract_id", "source_contract_no")
+    def _onchange_contract_milestones(self):
+        for record in self:
+            number = self._normalize_milestone_contract_no(record.contract_id.name or record.source_contract_no)
+            origin_number = self._normalize_milestone_contract_no(
+                record._origin.contract_id.name or record._origin.source_contract_no
+            )
+            if record._origin and number == origin_number:
+                continue
+            siblings = record._milestone_siblings()
+            if record._origin:
+                siblings -= record._origin
+            for name in ("actual_arrival_date", "actual_acceptance_date"):
+                dated = siblings.filtered(name).sorted(
+                    key=lambda item: (item.write_date or item.create_date, item.id), reverse=True
+                )
+                record[name] = dated[0][name] if dated else False
+                record[f"{name}_text"] = False
+
+    def _sync_contract_milestones(self, vals_list, inherit_missing=False):
+        if self.env.context.get("skip_milestone_sync"):
+            return
+        for record, vals in zip(self, vals_list):
+            siblings = record._milestone_siblings()
+            shared_vals = {}
+            for name in ("actual_arrival_date", "actual_acceptance_date"):
+                if vals.get(name):
+                    shared_vals[name] = fields.Date.to_date(vals[name])
+                elif inherit_missing or name in vals:
+                    dated = (
+                        (siblings - record)
+                        .filtered(name)
+                        .sorted(key=lambda item: (item.write_date or item.create_date, item.id), reverse=True)
+                    )
+                    if dated:
+                        shared_vals[name] = dated[0][name]
+                if name in shared_vals:
+                    shared_vals[f"{name}_text"] = False
+            changed = siblings.filtered(lambda item: any(item[name] != value for name, value in shared_vals.items()))
+            if changed:
+                changed.with_context(skip_milestone_sync=True, skip_zfmd_sync=True, auto_link_sync=True).write(
+                    shared_vals
+                )
+
     @api.model_create_multi
     def create(self, vals_list):
         for vals in vals_list:
@@ -269,6 +355,7 @@ class ZfmdReceivablePlan(models.Model):
             vals["actual_payment_manual"] = bool(vals.get("actual_payment_date") or vals.get("actual_payment_amount"))
             vals["actual_invoice_manual"] = bool(vals.get("actual_invoice_date"))
         records = super().create(vals_list)
+        records._sync_contract_milestones(vals_list, inherit_missing=True)
         if not self.env.context.get("skip_zfmd_sync"):
             self.env["zfmd.sync.engine"].refresh_from_receivables(
                 self.env["zfmd.sync.engine"]._contract_numbers(records)
@@ -276,6 +363,10 @@ class ZfmdReceivablePlan(models.Model):
         return records
 
     def write(self, vals):
+        if {"contract_id", "source_contract_no"} & set(vals) and len(self) > 1:
+            for record in self:
+                record.write(vals)
+            return True
         old_contract_numbers = self.env["zfmd.sync.engine"]._contract_numbers(self)
         vals = dict(vals)
         if not self.env.context.get("auto_link_sync"):
@@ -288,7 +379,25 @@ class ZfmdReceivablePlan(models.Model):
         if vals.get("contract_id"):
             contract = self.env["zfmd.contract"].browse(vals["contract_id"])
             vals.update(self._prepare_contract_sync_vals(contract))
+        relink = bool({"contract_id", "source_contract_no"} & set(vals))
+        if relink and self:
+            contract = (
+                self.env["zfmd.contract"].browse(vals.get("contract_id")) if "contract_id" in vals else self.contract_id
+            )
+            number = self._normalize_milestone_contract_no(
+                contract.name or vals.get("source_contract_no", self.source_contract_no)
+            )
+            old_number = self._normalize_milestone_contract_no(self.contract_id.name or self.source_contract_no)
+            if number != old_number:
+                for name in ("actual_arrival_date", "actual_acceptance_date"):
+                    vals.setdefault(name, False)
+                    vals.setdefault(f"{name}_text", False)
         result = super().write(vals)
+        restoring = vals.get("is_deleted") is False
+        if restoring or {"actual_arrival_date", "actual_acceptance_date", "contract_id", "source_contract_no"} & set(
+            vals
+        ):
+            self._sync_contract_milestones([vals] * len(self), inherit_missing=relink or restoring)
         if not self.env.context.get("skip_zfmd_sync"):
             contract_numbers = old_contract_numbers | self.env["zfmd.sync.engine"]._contract_numbers(self)
             self.env["zfmd.sync.engine"].refresh_from_receivables(contract_numbers)

@@ -127,10 +127,8 @@ class ZfmdContract(models.Model):
         for record in self:
             record._apply_partner_info(record.partner_id)
             record._apply_reference_contract_info(partner=record.partner_id)
-            if not record._origin or not record._origin.customer_code:
-                record.customer_code_manual = False
-                if record.partner_id and record.partner_id.customer_code:
-                    record.customer_code = record.partner_id.customer_code
+            record.customer_code_manual = False
+            record.customer_code = self.env["res.partner"]._find_zfmd_customer_code(record.partner_id.name)
 
     @api.onchange("contract_key")
     def _onchange_contract_key(self):
@@ -141,8 +139,7 @@ class ZfmdContract(models.Model):
     @api.onchange("customer_code")
     def _onchange_customer_code(self):
         for record in self:
-            if record.customer_code != record._origin.customer_code:
-                record.customer_code_manual = True
+            record.customer_code_manual = False
 
     @api.onchange("site_id")
     def _onchange_site_id(self):
@@ -159,6 +156,24 @@ class ZfmdContract(models.Model):
             record.province_name = site.province_name or record.province_name
             record.group_name = site.group_name or record.group_name
             record._apply_reference_contract_info(site=site, partner=record.partner_id)
+            record._onchange_company_hierarchy()
+
+    @api.onchange("province_name")
+    def _onchange_company_hierarchy(self):
+        for record in self:
+            if record.site_id and record.province_name:
+                defaults = record.site_id._company_hierarchy_vals(record.province_name)
+                for name in ("customer_level_1", "customer_level_2", "customer_level_3"):
+                    record[name] = defaults.get(name, False)
+
+    def _prepare_site_hierarchy_vals(self, vals):
+        vals = dict(vals)
+        site = self.env["zfmd.site"].browse(vals.get("site_id")) if "site_id" in vals else self[:1].site_id
+        province = vals.get("province_name") if "province_name" in vals else self[:1].province_name
+        if site and province:
+            for name, value in site._company_hierarchy_vals(province).items():
+                vals.setdefault(name, value)
+        return vals
 
     def _apply_partner_info(self, partner):
         if not partner:
@@ -188,6 +203,8 @@ class ZfmdContract(models.Model):
         domain = []
         if site:
             domain = [("site_id", "=", site.id)]
+            if self.province_name:
+                domain.append(("province_name", "=", self.province_name))
         elif partner:
             domain = [("partner_id", "=", partner.id)]
         if not domain:
@@ -332,6 +349,8 @@ class ZfmdContract(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list):
+        customer_codes = [vals.get("customer_code") for vals in vals_list]
+        vals_list = [self._prepare_site_hierarchy_vals(vals) for vals in vals_list]
         for vals in vals_list:
             if vals.get("name"):
                 vals["name"] = self._normalize_contract_name(vals["name"])
@@ -345,17 +364,33 @@ class ZfmdContract(models.Model):
             if "delivery_department" in vals:
                 vals["delivery_department"] = normalize_delivery_department(vals.get("delivery_department"))
             partner = self.env["res.partner"].browse(vals.get("partner_id"))
-            vals["customer_code_manual"] = bool(
-                vals.get("customer_code") and vals.get("customer_code") != partner.customer_code
-            )
-            if vals.get("partner_id") and not vals["customer_code_manual"]:
-                vals["customer_code"] = partner.customer_code or False
+            vals["customer_code_manual"] = False
+            if not vals.get("customer_code"):
+                vals["customer_code"] = self.env["res.partner"]._find_zfmd_customer_code(partner.name)
         records = super().create(vals_list)
+        if not self.env.context.get("skip_customer_code_sync"):
+            for record, code in zip(records, customer_codes):
+                if not record.is_deleted:
+                    self.env["res.partner"]._sync_zfmd_customer_code(record.partner_id.name, code)
         if not self.env.context.get("skip_zfmd_sync"):
             self.env["zfmd.sync.engine"].sync_contracts(records)
         return records
 
     def write(self, vals):
+        if vals.get("is_deleted") is False and not self.env.context.get("skip_customer_code_sync"):
+            if len(self) > 1:
+                for record in self:
+                    record.write(vals)
+                return True
+            code = self.env["res.partner"]._find_zfmd_customer_code(self.partner_id.name)
+            if code and not vals.get("customer_code"):
+                vals = {**vals, "customer_code": code}
+        if {"site_id", "province_name"} & set(vals):
+            if len(self) > 1:
+                for record in self:
+                    record.write(vals)
+                return True
+            vals = self._prepare_site_hierarchy_vals(vals)
         previous_service_keys = {
             (record.site_id.name, record.province_name)
             for record in self
@@ -373,18 +408,15 @@ class ZfmdContract(models.Model):
             vals["site_category"] = self._normalize_site_category(vals.get("site_category"))
         if "delivery_department" in vals:
             vals["delivery_department"] = normalize_delivery_department(vals.get("delivery_department"))
-        if "customer_code" in vals and not self.env.context.get("auto_customer_code"):
-            partner = (
-                self.env["res.partner"].browse(vals.get("partner_id"))
-                if vals.get("partner_id")
-                else self[:1].partner_id
-            )
-            vals["customer_code_manual"] = bool(
-                vals.get("customer_code") and vals.get("customer_code") != partner.customer_code
-            )
-        if vals.get("partner_id") and "customer_code" not in vals and not any(self.mapped("customer_code_manual")):
-            vals["customer_code"] = self.env["res.partner"].browse(vals["partner_id"]).customer_code or False
+        if {"customer_code", "partner_id"} & set(vals):
+            vals["customer_code_manual"] = False
+        if vals.get("partner_id") and "customer_code" not in vals:
+            partner = self.env["res.partner"].browse(vals["partner_id"])
+            vals["customer_code"] = self.env["res.partner"]._find_zfmd_customer_code(partner.name)
         result = super().write(vals)
+        if {"partner_id", "customer_code"} & set(vals) and not self.env.context.get("skip_customer_code_sync"):
+            for record in self.filtered(lambda item: not item.is_deleted):
+                self.env["res.partner"]._sync_zfmd_customer_code(record.partner_id.name, vals.get("customer_code"))
         if not self.env.context.get("skip_zfmd_sync"):
             self.env["zfmd.sync.engine"].sync_contracts(self, previous_service_keys=previous_service_keys)
         return result

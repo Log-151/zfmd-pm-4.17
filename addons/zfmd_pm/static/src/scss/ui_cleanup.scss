@@ -654,3 +654,37 @@
         text-align: right !important;
     }
 }
+
+.o_form_view .o_zfmd_contract_identity {
+    .o_zfmd_long_name_field {
+        min-width: 0;
+    }
+
+    .o_field_char,
+    .o_field_many2one,
+    .o_field_many2one a {
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+}
+
+.o_list_view.o_zfmd_contract_tree {
+    th[data-name="contract_name"],
+    td.o_data_cell[data-name="contract_name"] {
+        min-width: 33rem !important;
+    }
+
+    th[data-name="partner_id"],
+    td.o_data_cell[data-name="partner_id"] {
+        min-width: 28rem !important;
+    }
+
+    td.o_data_cell[data-name="contract_name"],
+    td.o_data_cell[data-name="partner_id"] {
+        &, span, a {
+            white-space: normal !important;
+            overflow-wrap: anywhere;
+            text-overflow: clip;
+        }
+    }
+}

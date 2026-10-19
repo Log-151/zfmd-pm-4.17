@@ -15,10 +15,12 @@ class ZfmdPaymentRecord(models.Model):
     _description = "回款登记"
     _inherit = [
         "mail.thread",
+        "zfmd.customer.code.mixin",
         "zfmd.soft.delete.mixin",
         "zfmd.entry.confirmation.mixin",
     ]
     _order = "payment_date desc, id desc"
+    _customer_name_field = "payer_name"
 
     active = fields.Boolean(string="有效", default=True, index=True)
     name = fields.Char(string="回款记录编号", required=True, copy=False, default="New")
@@ -119,16 +121,24 @@ class ZfmdPaymentRecord(models.Model):
                 type_ids.append(payment_type.id)
         return [(6, 0, type_ids)] if type_ids else False
 
+    @api.onchange("payer_name")
+    def _onchange_customer_name(self):
+        self._onchange_customer_name_code()
+
     @api.onchange("contract_id")
     def _onchange_contract_id(self):
         for record in self:
             if record.contract_id:
                 for key, value in record._prepare_contract_sync_vals(record.contract_id).items():
                     setattr(record, key, value)
+                record._onchange_customer_name_code()
 
     @api.onchange("site_name")
     def _onchange_site_name(self):
         for record in self:
+            if record.contract_id:
+                record._onchange_contract_id()
+                continue
             site_name = (record.site_name or "").strip()
             if not site_name:
                 continue

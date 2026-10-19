@@ -222,10 +222,11 @@ class ZfmdContractImportWizard(models.TransientModel, ZfmdImportUtilityMixin):
         handover_meeting_date, handover_meeting_date_text = self._parse_date_and_text(
             row.get("handover_meeting_date"), "交底会时间", warn_list
         )
-        return {
+        vals = {
             "name": contract_no,
             "contract_key": self._extract_contract_key(contract_no),
             "contract_name": self._clean_value(row.get("contract_name")) or False,
+            "customer_code": self._clean_value(row.get("customer_code")) or False,
             "customer_level_1": self._clean_value(row.get("customer_level_1")) or False,
             "customer_level_2": self._clean_value(row.get("customer_level_2")) or False,
             "customer_level_3": self._clean_value(row.get("customer_level_3")) or False,
@@ -269,6 +270,10 @@ class ZfmdContractImportWizard(models.TransientModel, ZfmdImportUtilityMixin):
             "note": self._clean_value(row.get("note")) or False,
             "state": "running",
         }
+        for name in ("customer_level_1", "customer_level_2", "customer_level_3"):
+            if not vals.get(name):
+                vals.pop(name, None)
+        return self.env["zfmd.contract"]._prepare_site_hierarchy_vals(vals)
 
     def _build_result_summary_html(
         self,

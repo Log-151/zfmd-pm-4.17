@@ -4,6 +4,7 @@ from . import entry_confirmation_mixin
 from . import business_mixin
 from . import contract_link_mixin
 from . import sync_engine
+from . import customer_code_mixin
 from . import res_partner
 from . import site
 from . import contract

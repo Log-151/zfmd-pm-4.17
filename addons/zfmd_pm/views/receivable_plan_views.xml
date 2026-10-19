@@ -12,6 +12,7 @@
                 <field name="display_contract_no" string="合同编号" width="180" optional="show"/>
                 <field name="contract_match_state" string="匹配状态" width="110" optional="show" widget="badge" decoration-success="contract_match_state == 'matched'" decoration-danger="contract_match_state == 'unmatched'" decoration-muted="contract_match_state == 'empty'"/>
                 <field name="customer_name" string="客户名称" width="360" optional="show"/>
+                <field name="customer_code" string="客户编码" width="120" optional="show"/>
                 <field name="site_name" string="场站" width="180" optional="show"/>
                 <field name="receivable_item_name" string="应收款项名称" width="220" optional="show"/>
                 <field name="receivable_amount" string="应收金额（元）" width="165" optional="show" class="text-end"/>
@@ -62,6 +63,7 @@
                             <field name="display_contract_no" readonly="1"/>
                             <field name="contract_match_state" readonly="1" widget="badge"/>
                             <field name="customer_name" class="o_zfmd_long_name_field"/>
+                            <field name="customer_code"/>
                         </group>
                         <group>
                             <field name="province_name"/>
@@ -88,6 +90,9 @@
                             <field name="actual_acceptance_date"/>
                         </group>
                     </group>
+                    <div class="text-muted" role="note">
+                        到货、验收时间保存后同步至同合同号的其他应收条目，以最新填写的非空日期为准。
+                    </div>
                     <group string="项目内容" class="o_zfmd_full_text_group" col="1">
                         <field name="project_content" nolabel="1"/>
                     </group>

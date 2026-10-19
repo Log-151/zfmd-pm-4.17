@@ -99,7 +99,10 @@ class ZfmdProjectManagementImportWizard(models.TransientModel, ZfmdImportUtility
             else:
                 vals[field_name] = self._clean_value(value) or False
         vals["name"] = self._clean_value(vals.get("name")) or False
-        return vals
+        for name in ("customer_level_1", "customer_level_2", "customer_level_3"):
+            if not vals.get(name):
+                vals.pop(name, None)
+        return self.env["zfmd.project.management"]._prepare_site_hierarchy_vals(vals)
 
     def _upsert_record(self, vals):
         model = self.env["zfmd.project.management"].sudo()

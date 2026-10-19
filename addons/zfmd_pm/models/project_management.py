@@ -8,6 +8,7 @@ class ZfmdProjectManagement(models.Model):
     _description = "项目管理"
     _inherit = [
         "mail.thread",
+        "zfmd.customer.code.mixin",
         "zfmd.soft.delete.mixin",
         "zfmd.entry.confirmation.mixin",
     ]
@@ -105,8 +106,6 @@ class ZfmdProjectManagement(models.Model):
             vals["contract_id"] = contract.id
             vals["contract_key"] = contract.contract_key or contract_model._extract_contract_key(contract.name)
             vals["contract_match_state"] = "matched"
-            if not vals.get("customer_code"):
-                vals["customer_code"] = contract.customer_code or contract.partner_id.customer_code or False
         elif "name" in vals:
             vals["contract_key"] = contract_model._extract_contract_key(vals.get("name"))
             vals["contract_match_state"] = "unmatched" if vals.get("name") else "empty"
@@ -114,19 +113,29 @@ class ZfmdProjectManagement(models.Model):
             vals["contract_match_state"] = "unmatched" if vals.get("name") else "empty"
         return vals
 
-    @api.onchange("site_name")
+    def _prepare_site_hierarchy_vals(self, vals):
+        vals = dict(vals)
+        site_name = vals.get("site_name", self[:1].site_name)
+        province = vals.get("province_name", self[:1].province_name)
+        site = self.env["zfmd.site"]._find_by_name_and_province(site_name, province)
+        if site:
+            for name, value in site._company_hierarchy_vals(province).items():
+                vals.setdefault(name, value)
+        return vals
+
+    @api.onchange("customer_name")
+    def _onchange_customer_name(self):
+        self._onchange_customer_name_code()
+
+    @api.onchange("site_name", "province_name")
     def _onchange_site_name(self):
         for record in self:
             site_name = (record.site_name or "").strip()
             if not site_name:
                 continue
-            site = self.env["zfmd.site"].search(
-                ["|", ("name", "=", site_name), ("other_name", "=", site_name)],
-                limit=2,
-            )
-            if len(site) != 1:
+            site = self.env["zfmd.site"]._find_by_name_and_province(site_name, record.province_name)
+            if not site:
                 continue
-            site = site[:1]
             record.province_name = site.province_name or record.province_name
             record.group_name = site.group_name or record.group_name
             if site.partner_id:
@@ -135,8 +144,10 @@ class ZfmdProjectManagement(models.Model):
                 record.customer_level_1 = site.partner_id.customer_level_1 or record.customer_level_1
                 record.customer_level_2 = site.partner_id.customer_level_2 or record.customer_level_2
                 record.customer_level_3 = site.partner_id.customer_level_3 or record.customer_level_3
+            for name, value in site._company_hierarchy_vals(record.province_name).items():
+                record[name] = value
             reference = self.env["zfmd.contract"].search(
-                [("site_id", "=", site.id)],
+                [("site_id", "=", site.id), ("province_name", "=", record.province_name)],
                 order="archive_date desc, id desc",
                 limit=1,
             )
@@ -150,7 +161,7 @@ class ZfmdProjectManagement(models.Model):
 
     @api.model_create_multi
     def create(self, vals_list):
-        vals_list = [self._prepare_contract_link_vals(vals) for vals in vals_list]
+        vals_list = [self._prepare_site_hierarchy_vals(self._prepare_contract_link_vals(vals)) for vals in vals_list]
         records = super().create(vals_list)
         if not self.env.context.get("skip_zfmd_sync"):
             self.env["zfmd.sync.engine"].sync_projects_to_contracts(
@@ -160,6 +171,12 @@ class ZfmdProjectManagement(models.Model):
         return records
 
     def write(self, vals):
+        if {"site_name", "province_name"} & set(vals):
+            if len(self) > 1:
+                for record in self:
+                    record.write(vals)
+                return True
+            vals = self._prepare_site_hierarchy_vals(vals)
         changed_fields = set(vals)
         old_contract_numbers = {record.contract_id.name or record.name for record in self}
         vals = dict(vals)

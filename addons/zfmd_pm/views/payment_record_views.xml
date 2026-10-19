@@ -14,6 +14,7 @@
                 <field name="display_contract_no" string="合同编号" width="180" optional="show"/>
                 <field name="contract_match_state" string="匹配状态" width="110" optional="show" widget="badge" decoration-success="contract_match_state == 'matched'" decoration-danger="contract_match_state == 'unmatched'" decoration-muted="contract_match_state == 'empty'"/>
                 <field name="payer_name" string="付款单位" width="360" optional="show"/>
+                <field name="customer_code" string="客户编码" width="120" optional="show"/>
                 <field name="site_name" string="场站" width="160" optional="show"/>
                 <field name="sale_manager" string="销售经理" width="110" optional="show" class="text-center"/>
                 <field name="payment_item_name" string="回款项名称" width="180" optional="show"/>
@@ -57,6 +58,7 @@
                             <field name="contract_match_state" readonly="1" widget="badge"/>
                             <field name="payment_date"/>
                             <field name="payer_name" class="o_zfmd_long_name_field"/>
+                            <field name="customer_code"/>
                             <field name="payment_item_name"/>
                             <field name="payment_type_ids" widget="many2many_tags"/>
                         </group>

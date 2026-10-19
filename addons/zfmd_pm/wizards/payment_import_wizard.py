@@ -153,6 +153,7 @@ class ZfmdPaymentImportWizard(models.TransientModel, ZfmdImportUtilityMixin):
         contract = self._find_contract_for_row(row)
         single_amount = self._parse_float(self._first_value(row, H_AMOUNT, H_AMOUNT_OLD))
         vals = {
+            "customer_code": self._header_value(row, "客户编码") or False,
             "contract_id": contract.id if contract else False,
             "source_contract_no": contract.name if contract else source_contract_no,
             "payment_date": payment_date,

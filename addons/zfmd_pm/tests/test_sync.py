@@ -609,10 +609,11 @@ class TestZfmdSync(TransactionCase):
         export_fields = [field_name for field_name, _label, _width in project_model._export_columns()]
         self.assertNotIn("progress_receivable_amount", export_fields)
 
-    def test_manual_customer_code_is_preserved(self):
+    def test_customer_code_changes_replace_previous_manual_code(self):
         self.contract.write({"customer_code": "MANUAL"})
         self.partner.write({"customer_code": "C-002"})
-        self.assertEqual(self.contract.customer_code, "MANUAL")
+        self.assertEqual(self.contract.customer_code, "C-002")
+        self.assertEqual(self.partner.customer_code, "C-002")
 
     def test_project_updates_contract_scalar_fields(self):
         project = self.env["zfmd.project.management"].search([("contract_id", "=", self.contract.id)])
@@ -998,3 +999,364 @@ class TestZfmdSync(TransactionCase):
         self.assertTrue(service.exists())
         self.assertFalse(service.contract_id)
         self.assertEqual(service.source_contract_no, "ZFMD/SD-99999-SH")
+
+    def test_selected_contract_snapshot_survives_site_onchange(self):
+        self.env["zfmd.contract"].create(
+            {
+                **self._contract_required_vals(),
+                "name": "ZFMD/SD-99881-SH",
+                "partner_id": self.partner.id,
+                "site_id": self.site.id,
+                "project_content": "同场站另一合同的项目内容",
+                "amount_total": 9999,
+            }
+        )
+        for model_name in ("zfmd.payment.record", "zfmd.receivable.plan"):
+            with self.subTest(model=model_name):
+                draft = self.env[model_name].new({"contract_id": self.contract.id})
+                draft._onchange_contract_id()
+                draft._onchange_site_name()
+                self.assertEqual(draft.project_content, self.contract.project_content)
+                self.assertEqual(draft.contract_amount, self.contract.amount_total)
+                self.assertNotEqual(draft.contract_amount, self.contract.amount_untaxed)
+
+    def test_import_uses_current_selected_contract_snapshot(self):
+        payment_wizard = self.env["zfmd.payment.import.wizard"].new({"file_name": "回款.xlsx"})
+        payment = payment_wizard._create_payment(
+            {"contract_id": self.contract.id, "project_content": "旧内容", "contract_amount": 1}
+        )
+        receivable_wizard = self.env["zfmd.receivable.import.wizard"].new({"file_name": "应收.xlsx"})
+        receivable = receivable_wizard._upsert_receivable(
+            {
+                "contract_id": self.contract.id,
+                "project_content": "旧内容",
+                "contract_amount": 1,
+                "receivable_item_name": "合同取值校验",
+            }
+        )
+        for record in (payment, receivable):
+            self.assertEqual(record.project_content, self.contract.project_content)
+            self.assertEqual(record.contract_amount, self.contract.amount_total)
+
+    def test_customer_code_batch_create_and_onchange(self):
+        partner_model = self.env["res.partner"].with_user(self.manager_user)
+        partners = partner_model.create(
+            [
+                {"name": "同名编码测试"},
+                {"name": "同名编码测试", "customer_code": "SAME-001"},
+                {"name": "同名编码测试"},
+                {"name": "不同名称编码测试", "customer_code": "OTHER-001"},
+            ]
+        )
+        self.assertEqual(partners[:3].mapped("customer_code"), ["SAME-001"] * 3)
+        self.assertEqual(partners[3].customer_code, "OTHER-001")
+        draft = partner_model.new({"name": "同名编码测试"})
+        draft._onchange_zfmd_customer_name()
+        self.assertEqual(draft.customer_code, "SAME-001")
+        partners[2].write({"customer_code": "SAME-002"})
+        self.assertEqual(partners[:3].mapped("customer_code"), ["SAME-002"] * 3)
+        self.assertEqual(partners[3].customer_code, "OTHER-001")
+
+    def test_customer_code_propagates_between_ledgers_and_partners(self):
+        partner = self.env["res.partner"].create({"name": self.partner.name})
+        payment = self.env["zfmd.payment.record"].create({"payer_name": self.partner.name})
+        receivable = self.env["zfmd.receivable.plan"].create({"customer_name": self.partner.name})
+        project = self.env["zfmd.project.management"].search([("contract_id", "=", self.contract.id)])
+        payment.with_user(self.manager_user).write({"customer_code": "SHARED-002"})
+        for record in (partner, self.partner, self.contract, payment, receivable, project):
+            self.assertEqual(record.customer_code, "SHARED-002")
+        self.assertEqual(project.entry_state, "confirmed")
+        draft = self.env["zfmd.receivable.plan"].new({"customer_name": self.partner.name})
+        draft._onchange_customer_name()
+        self.assertEqual(draft.customer_code, "SHARED-002")
+        draft.customer_name = "完全不同的客户"
+        draft._onchange_customer_name()
+        self.assertFalse(draft.customer_code)
+
+    def test_customer_code_on_unmatched_batch_entries(self):
+        payments = self.env["zfmd.payment.record"].create(
+            [
+                {"payer_name": "无合同同名客户"},
+                {"payer_name": "无合同同名客户", "customer_code": "NO-CONTRACT"},
+                {"payer_name": "无合同同名客户"},
+            ]
+        )
+        self.assertEqual(payments.mapped("customer_code"), ["NO-CONTRACT"] * 3)
+        receivable = self.env["zfmd.receivable.plan"].create({"customer_name": "无合同同名客户"})
+        self.assertEqual(receivable.customer_code, "NO-CONTRACT")
+
+    def test_customer_code_imports_share_model_rules(self):
+        payment_wizard = self.env["zfmd.payment.import.wizard"].new({"file_name": "编码回款.xlsx"})
+        vals, error = payment_wizard._prepare_payment_vals(
+            {
+                "合同号": self.contract.name,
+                "付款单位": self.partner.name,
+                "回款日期": "2026-10-19",
+                "客户编码": "IMPORTED-001",
+            }
+        )
+        self.assertFalse(error)
+        payment = payment_wizard._create_payment(vals)
+        self.assertEqual(self.partner.customer_code, "IMPORTED-001")
+        wizard = self.env["zfmd.receivable.import.wizard"].new({"file_name": "编码应收.xlsx"})
+        vals, error = wizard._prepare_receivable_vals(
+            {"合同编号": self.contract.name, "应收款项名称": "编码导入", "客户编码": "IMPORTED-002"}
+        )
+        self.assertFalse(error)
+        receivable = wizard._upsert_receivable(vals)
+        for record in (self.partner, self.contract, payment, receivable):
+            self.assertEqual(record.customer_code, "IMPORTED-002")
+
+    def test_customer_code_does_not_update_deleted_or_archived_payments(self):
+        payment_model = self.env["zfmd.payment.record"]
+        deleted = payment_model.create({"payer_name": self.partner.name})
+        archived = payment_model.create({"payer_name": self.partner.name})
+        deleted.unlink()
+        archived.write({"active": False})
+        self.partner.write({"customer_code": "ACTIVE-ONLY"})
+        self.assertEqual(deleted.customer_code, "C-001")
+        self.assertEqual(archived.customer_code, "C-001")
+
+    def test_site_province_company_hierarchy_and_manual_override(self):
+        self.site.with_context(skip_zfmd_sync=True).write(
+            {
+                "province_name": "测试省区",
+                "customer_level_1": "一级集团",
+                "customer_level_2": "二级区域",
+                "customer_level_3": "三级公司",
+            }
+        )
+        draft = self.env["zfmd.contract"].new({"site_id": self.site.id, "province_name": "测试省区"})
+        draft._onchange_company_hierarchy()
+        self.assertEqual(draft.customer_level_1, "一级集团")
+        self.assertEqual(draft.customer_level_2, "二级区域")
+        self.assertEqual(draft.customer_level_3, "三级公司")
+        draft.province_name = "另一省区"
+        draft._onchange_company_hierarchy()
+        self.assertFalse(draft.customer_level_1)
+        contract = self.env["zfmd.contract"].create(
+            {
+                **self._contract_required_vals(),
+                "name": "ZFMD/SD-99882-SH",
+                "partner_id": self.partner.id,
+                "site_id": self.site.id,
+                "customer_level_2": "手工二级公司",
+            }
+        )
+        self.assertEqual(contract.customer_level_1, "一级集团")
+        self.assertEqual(contract.customer_level_2, "手工二级公司")
+        contract.write({"customer_level_3": "手工三级公司"})
+        self.assertEqual(contract.customer_level_3, "手工三级公司")
+
+    def test_company_hierarchy_import_uses_existing_contract_fallback(self):
+        self.contract.with_context(skip_zfmd_sync=True).write(
+            {"customer_level_1": "历史一级", "customer_level_2": "历史二级", "customer_level_3": "历史三级"}
+        )
+        wizard = self.env["zfmd.contract.import.wizard"].new({"file_name": "层级.xlsx"})
+        vals = wizard._prepare_contract_vals(
+            {**self._contract_required_vals(), "name": "ZFMD/SD-99883-SH"},
+            self.partner.id,
+            self.site.id,
+            [],
+        )
+        contract = self.env["zfmd.contract"].create(vals)
+        self.assertEqual(contract.customer_level_1, "历史一级")
+        self.assertEqual(contract.customer_level_2, "历史二级")
+        self.assertEqual(contract.customer_level_3, "历史三级")
+
+    def test_project_company_hierarchy_matches_site_and_province(self):
+        self.site.with_context(skip_zfmd_sync=True).write(
+            {"province_name": "测试省区", "customer_level_1": "省区一公司"}
+        )
+        other_partner = self.env["res.partner"].create({"name": "另一省区客户"})
+        self.env["zfmd.site"].create(
+            {
+                "name": self.site.name,
+                "province_name": "另一省区",
+                "partner_id": other_partner.id,
+                "customer_level_1": "省区二公司",
+            }
+        )
+        draft = self.env["zfmd.project.management"].new(
+            {"name": "未匹配项目", "site_name": self.site.name, "province_name": "另一省区"}
+        )
+        draft._onchange_site_name()
+        self.assertEqual(draft.customer_level_1, "省区二公司")
+        wizard = self.env["zfmd.project.management.import.wizard"].new({"file_name": "项目层级.xlsx"})
+        vals = wizard._prepare_vals({"name": "未匹配项目", "site_name": self.site.name, "province_name": "测试省区"})
+        self.assertEqual(vals["customer_level_1"], "省区一公司")
+
+    def test_receivable_milestones_sync_on_save_and_keep_contracts_separate(self):
+        model = self.env["zfmd.receivable.plan"].with_user(self.manager_user)
+        first, second = model.create(
+            [
+                {"contract_id": self.contract.id, "receivable_item_name": "首款"},
+                {"contract_id": self.contract.id, "receivable_item_name": "尾款"},
+            ]
+        )
+        other = model.create({"source_contract_no": "ZFMD/SD-99999-1-SH"})
+        arrival = fields.Date.from_string("2026-10-01")
+        acceptance = fields.Date.from_string("2026-10-15")
+        first.write({"actual_arrival_date": arrival, "actual_acceptance_date": acceptance})
+        self.assertEqual(second.actual_arrival_date, arrival)
+        self.assertEqual(second.actual_acceptance_date, acceptance)
+        self.assertEqual(second.entry_state, "confirmed")
+        self.assertFalse(other.actual_arrival_date)
+        self.assertFalse(other.actual_acceptance_date)
+        second.write({"actual_arrival_date": "2026-10-03"})
+        self.assertEqual(first.actual_arrival_date, fields.Date.from_string("2026-10-03"))
+        self.assertEqual(first.actual_acceptance_date, acceptance)
+        third = model.create({"contract_id": self.contract.id, "receivable_item_name": "新增款项"})
+        self.assertEqual(third.actual_arrival_date, first.actual_arrival_date)
+        self.assertEqual(third.actual_acceptance_date, acceptance)
+
+    def test_receivable_milestones_batch_create_last_nonempty_value_wins(self):
+        records = self.env["zfmd.receivable.plan"].create(
+            [
+                {"source_contract_no": "ZFMD/SD-88771-SH", "actual_arrival_date": "2026-09-01"},
+                {
+                    "source_contract_no": "ZFMD/SD-88771-SH",
+                    "actual_arrival_date": "2026-09-03",
+                    "actual_acceptance_date": "2026-09-10",
+                },
+                {"source_contract_no": "ZFMD/SD-88771-SH"},
+            ]
+        )
+        self.assertEqual(records.mapped("actual_arrival_date"), [fields.Date.from_string("2026-09-03")] * 3)
+        self.assertEqual(records.mapped("actual_acceptance_date"), [fields.Date.from_string("2026-09-10")] * 3)
+
+    def test_receivable_milestones_handle_core_number_without_stale_link_leakage(self):
+        model = self.env["zfmd.receivable.plan"]
+        core = model.create({"source_contract_no": self.contract.contract_key})
+        linked = model.create({"contract_id": self.contract.id})
+        other_contract = self.env["zfmd.contract"].create(
+            {**self._contract_required_vals(), "name": "ZFMD/SD-99884-SH", "site_id": self.site.id}
+        )
+        other = model.create({"contract_id": other_contract.id})
+        other.with_context(skip_zfmd_sync=True).write({"source_contract_no": self.contract.name})
+        linked.write({"actual_acceptance_date": "2026-10-18"})
+        self.assertEqual(core.actual_acceptance_date, fields.Date.from_string("2026-10-18"))
+        self.assertFalse(other.actual_acceptance_date)
+        unnumbered = model.create([{}, {}])
+        unnumbered[0].write({"actual_arrival_date": "2026-10-18"})
+        self.assertFalse(unnumbered[1].actual_arrival_date)
+
+    def test_receivable_milestones_ignore_deleted_and_relink_without_old_dates(self):
+        model = self.env["zfmd.receivable.plan"]
+        deleted = model.create({"contract_id": self.contract.id})
+        active = model.create({"contract_id": self.contract.id})
+        deleted.unlink()
+        active.write({"actual_arrival_date": "2026-10-01"})
+        self.assertFalse(deleted.actual_arrival_date)
+        other = model.create({"source_contract_no": "ZFMD/SD-88772-SH"})
+        active.write({"contract_id": False, "source_contract_no": "ZFMD/SD-88772-SH"})
+        self.assertFalse(other.actual_arrival_date)
+        self.assertFalse(active.actual_arrival_date)
+        newcomer = model.create({"source_contract_no": "ZFMD/SD-88772-SH"})
+        self.assertFalse(newcomer.actual_arrival_date)
+
+    def test_receivable_milestones_import_last_nonempty_wins_and_blanks_preserve(self):
+        wizard = self.env["zfmd.receivable.import.wizard"].new({"file_name": "日期.xlsx"})
+        common = {"合同编号": self.contract.name, "应收款项名称": "日期导入"}
+        vals, error = wizard._prepare_receivable_vals({**common, "实际到货时间": "2026-09-01"})
+        self.assertFalse(error)
+        first = wizard._upsert_receivable(vals)
+        vals, error = wizard._prepare_receivable_vals(
+            {**common, "实际到货时间": "2026-09-03", "实际验收时间": "2026-09-10"}
+        )
+        second = wizard._upsert_receivable(vals)
+        self.assertEqual(first.actual_arrival_date, fields.Date.from_string("2026-09-03"))
+        self.assertEqual(first.actual_acceptance_date, fields.Date.from_string("2026-09-10"))
+        vals, error = wizard._prepare_receivable_vals(common)
+        self.assertNotIn("actual_arrival_date", vals)
+        self.assertNotIn("actual_acceptance_date", vals)
+        third = wizard._upsert_receivable(vals)
+        self.assertEqual(third.actual_arrival_date, first.actual_arrival_date)
+        self.assertEqual(third.actual_acceptance_date, second.actual_acceptance_date)
+        first.write({"import_source_hash": "milestone-reimport", "import_source_row": 1})
+        wizard._upsert_receivable({**vals, "import_source_hash": "milestone-reimport", "import_source_row": 1})
+        self.assertEqual(first.actual_arrival_date, fields.Date.from_string("2026-09-03"))
+
+    def test_receivable_milestones_edit_one_date_does_not_change_other_date(self):
+        model = self.env["zfmd.receivable.plan"]
+        first, second = model.with_context(skip_milestone_sync=True).create(
+            [
+                {"contract_id": self.contract.id, "actual_acceptance_date": "2026-09-10"},
+                {"contract_id": self.contract.id, "actual_acceptance_date": "2026-09-12"},
+            ]
+        )
+        first = model.browse(first.id)
+        second = model.browse(second.id)
+        first.write({"actual_arrival_date": "2026-09-01"})
+        self.assertEqual(first.actual_acceptance_date, fields.Date.from_string("2026-09-10"))
+        self.assertEqual(second.actual_acceptance_date, fields.Date.from_string("2026-09-12"))
+        first.write({"actual_acceptance_date": "2026-09-15"})
+        self.assertEqual(second.actual_acceptance_date, fields.Date.from_string("2026-09-15"))
+
+    def test_customer_code_contract_batch_keeps_explicit_code_over_defaults(self):
+        common = {**self._contract_required_vals(), "partner_id": self.partner.id, "site_id": self.site.id}
+        contracts = self.env["zfmd.contract"].create(
+            [
+                {**common, "name": "ZFMD/SD-99885-SH"},
+                {**common, "name": "ZFMD/SD-99886-SH", "customer_code": "BATCH-CODE"},
+                {**common, "name": "ZFMD/SD-99887-SH"},
+            ]
+        )
+        self.assertEqual(contracts.mapped("customer_code"), ["BATCH-CODE"] * 3)
+        self.assertEqual(self.partner.customer_code, "BATCH-CODE")
+
+    def test_customer_code_name_change_uses_destination_customer_code(self):
+        other = self.env["res.partner"].create({"name": "目标客户名称", "customer_code": "DESTINATION"})
+        partner = self.env["res.partner"].create({"name": "原客户名称", "customer_code": "ORIGINAL"})
+        partner.write({"name": other.name})
+        self.assertEqual(partner.customer_code, "DESTINATION")
+        self.assertEqual(other.customer_code, "DESTINATION")
+        payment = self.env["zfmd.payment.record"].create({"payer_name": "原付款单位", "customer_code": "OLD"})
+        payment.write({"payer_name": other.name})
+        self.assertEqual(payment.customer_code, "DESTINATION")
+        self.assertEqual(other.customer_code, "DESTINATION")
+
+    def test_site_province_match_can_use_legacy_contract_province(self):
+        self.assertFalse(self.site.province_name)
+        self.assertEqual(
+            self.env["zfmd.site"]._find_by_name_and_province(self.site.name, self.contract.province_name),
+            self.site,
+        )
+        self.assertFalse(self.env["zfmd.site"]._find_by_name_and_province(self.site.name, "不存在的省区"))
+
+    def test_receivable_milestones_onchange_contract_does_not_carry_old_dates(self):
+        model = self.env["zfmd.receivable.plan"]
+        model.create({"contract_id": self.contract.id, "actual_arrival_date": "2026-10-01"})
+        draft = model.new({"contract_id": self.contract.id})
+        draft._onchange_contract_milestones()
+        self.assertEqual(draft.actual_arrival_date, fields.Date.from_string("2026-10-01"))
+        draft.contract_id = False
+        draft.source_contract_no = "ZFMD/SD-88773-SH"
+        draft._onchange_contract_milestones()
+        self.assertFalse(draft.actual_arrival_date)
+        self.assertFalse(draft.actual_acceptance_date)
+
+    def test_customer_code_restored_entries_join_current_customer_code(self):
+        payment_model = self.env["zfmd.payment.record"]
+        deleted = payment_model.create({"payer_name": self.partner.name})
+        archived = payment_model.create({"payer_name": self.partner.name})
+        deleted.unlink()
+        archived.write({"active": False})
+        self.partner.write({"customer_code": "CURRENT-CODE"})
+        deleted.action_restore()
+        archived.write({"active": True})
+        for record in (deleted, archived, self.partner, self.contract):
+            self.assertEqual(record.customer_code, "CURRENT-CODE")
+        self.contract.unlink()
+        self.partner.write({"customer_code": "RESTORED-CONTRACT-CODE"})
+        self.contract.action_restore()
+        self.assertEqual(self.contract.customer_code, "RESTORED-CONTRACT-CODE")
+
+    def test_receivable_milestones_restore_uses_current_contract_dates(self):
+        model = self.env["zfmd.receivable.plan"]
+        deleted = model.create({"contract_id": self.contract.id, "actual_arrival_date": "2026-09-01"})
+        deleted.unlink()
+        active = model.create({"contract_id": self.contract.id, "actual_arrival_date": "2026-10-01"})
+        deleted.action_restore()
+        self.assertEqual(deleted.actual_arrival_date, active.actual_arrival_date)
+        self.assertEqual(active.actual_arrival_date, fields.Date.from_string("2026-10-01"))

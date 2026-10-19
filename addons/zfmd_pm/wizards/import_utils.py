@@ -345,6 +345,7 @@ CONTRACT_FIELD_ALIASES = {
     "name": ["合同编号", "合同号", "销售合同编号"],
     "_customer_name": ["客户名称", "客户", "付款单位", "甲方", "委托方"],
     "contract_name": ["合同名称", "项目名称"],
+    "customer_code": ["客户编码"],
     "customer_level_1": ["一级公司", "一级客户"],
     "customer_level_2": ["二级公司", "二级客户"],
     "customer_level_3": ["三级公司", "三级客户"],
@@ -382,6 +383,7 @@ CONTRACT_FIELD_LABELS = {
     "name": "合同编号",
     "_customer_name": "客户名称",
     "contract_name": "合同名称",
+    "customer_code": "客户编码",
     "customer_level_1": "一级公司",
     "customer_level_2": "二级公司",
     "customer_level_3": "三级公司",
@@ -448,6 +450,7 @@ INVOICE_FIELD_ALIASES = {
 }
 
 PAYMENT_FIELD_ALIASES = {
+    "客户编码": ["客户编码"],
     "合同号": ["合同号", "合同编号"],
     "回款日期": ["回款日期", "日期"],
     "付款单位": ["付款单位"],
@@ -494,6 +497,7 @@ PROJECT_START_FIELD_ALIASES = {
 }
 
 RECEIVABLE_FIELD_ALIASES = {
+    "客户编码": ["客户编码"],
     "合同编号": ["合同编号", "合同号"],
     "客户名称": ["客户名称", "客户"],
     "省（区）": ["省（区）", "省区"],
