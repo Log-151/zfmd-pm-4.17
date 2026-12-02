@@ -240,6 +240,10 @@ class ZfmdInvoiceRecord(models.Model):
     @api.onchange("site_name")
     def _onchange_site_name(self):
         for record in self:
+            # 场站兜底不能覆盖已经明确选择的合同。
+            if record.contract_id:
+                record._onchange_contract_id()
+                continue
             site_name = (record.site_name or "").strip()
             if not site_name:
                 continue
@@ -282,6 +286,7 @@ class ZfmdInvoiceRecord(models.Model):
                 for key, value in self._prepare_contract_sync_vals(contract).items():
                     if not vals.get(key):
                         vals[key] = value
+                vals["contract_amount"] = contract.amount_total
                 vals["source_contract_no"] = contract.name
             vals["amount_untaxed_manual"] = bool(vals.get("amount_untaxed"))
             vals["actual_payment_manual"] = bool(vals.get("actual_payment_date") or vals.get("actual_payment_amount"))
@@ -318,6 +323,7 @@ class ZfmdInvoiceRecord(models.Model):
             for key, value in self._prepare_contract_sync_vals(contract).items():
                 if not vals.get(key):
                     vals[key] = value
+            vals["contract_amount"] = contract.amount_total
             vals["source_contract_no"] = contract.name
         if "amount_untaxed" in vals and not self.env.context.get("auto_amount_untaxed"):
             vals["amount_untaxed_manual"] = True

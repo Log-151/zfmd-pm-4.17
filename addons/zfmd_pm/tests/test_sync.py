@@ -1,5 +1,8 @@
+from unittest.mock import patch
+
 from odoo.exceptions import ValidationError
-from odoo.tests.common import TransactionCase
+from odoo.tests.common import Form, TransactionCase
+from odoo.tools.safe_eval import safe_eval
 
 from odoo import api, fields
 
@@ -1406,3 +1409,107 @@ class TestZfmdSync(TransactionCase):
         dates = contracts.mapped("write_date")
         self.env["res.partner"]._reconcile_zfmd_customer_codes()
         self.assertEqual(contracts.mapped("write_date"), dates)
+
+    def _invoice_collision_contract(self):
+        partner = self.env["res.partner"].create({"name": "同场站另一个开票客户"})
+        return self.env["zfmd.contract"].create(
+            {
+                **self._contract_required_vals(),
+                "name": "ZFMD/SD-88663-SH",
+                "partner_id": partner.id,
+                "site_id": self.site.id,
+                "amount_total": 28000,
+                "project_content": "同场站另一合同内容",
+                "archive_date": "2099-01-01",
+            }
+        )
+
+    def test_invoice_form_selected_contract_survives_site_onchange(self):
+        other = self._invoice_collision_contract()
+        self.site.partner_id = other.partner_id
+        with Form(self.env["zfmd.invoice.record"]) as form:
+            form.invoice_date = fields.Date.to_date("2026-11-01")
+            form.contract_id = self.contract
+            self.assertEqual(form.contract_amount, self.contract.amount_total)
+            self.assertEqual(form.invoice_partner_name, self.partner.name)
+            self.assertEqual(form.project_content, self.contract.project_content)
+            form.invoice_amount = 123
+            form.contract_id = other
+            self.assertEqual(form.contract_amount, 28000)
+            self.assertEqual(form.invoice_partner_name, other.partner_id.name)
+            self.assertEqual(form.invoice_amount, 123)
+            form.contract_id = self.contract
+        invoice = form.record
+        self.assertEqual(invoice.contract_amount, self.contract.amount_total)
+        self.assertEqual(invoice.invoice_partner_name, self.partner.name)
+        self.assertEqual(invoice.invoice_amount, 123)
+
+    def test_invoice_site_fallback_without_contract(self):
+        other = self._invoice_collision_contract()
+        self.site.partner_id = other.partner_id
+        invoice = self.env["zfmd.invoice.record"].new({"site_name": self.site.name})
+        invoice._onchange_site_name()
+        self.assertEqual(invoice.contract_amount, other.amount_total)
+        self.assertEqual(invoice.invoice_partner_name, other.partner_id.name)
+        self.assertFalse(invoice.contract_id)
+
+    def test_invoice_save_and_import_contract_amount_preserve_invoice_details(self):
+        wizard = self.env["zfmd.invoice.import.wizard"].new({})
+        vals, error = wizard._prepare_invoice_vals(
+            {
+                "合同号": self.contract.name,
+                "开票日期": "2026-11-01",
+                "开票单位": "手动维护的开票抬头",
+                "合同金额（元）": 28000,
+                "发票金额（元）": 123,
+            }
+        )
+        self.assertFalse(error)
+        invoice = wizard._create_invoice(vals)
+        self.assertEqual(invoice.contract_amount, self.contract.amount_total)
+        self.assertEqual(invoice.invoice_partner_name, "手动维护的开票抬头")
+        self.assertEqual(invoice.invoice_amount, 123)
+        other = self._invoice_collision_contract()
+        invoice.write({"contract_id": other.id, "contract_amount": 999, "invoice_partner_name": "手工切换抬头"})
+        self.assertEqual(invoice.contract_amount, other.amount_total)
+        invoice.write({"note": "不重写历史发票"})
+        self.assertEqual(invoice.invoice_partner_name, "手工切换抬头")
+        self.assertEqual(invoice.invoice_amount, 123)
+        self.assertEqual(invoice.entry_state, "confirmed")
+
+    def test_project_due_refresh_clock_boundaries_without_ledger_edit(self):
+        model = self.env["zfmd.receivable.plan"]
+        due = fields.Date.to_date("2026-11-10")
+        common = {"contract_id": self.contract.id, "receivable_date": due, "payment_category": "未回款"}
+        model.create(
+            [
+                {**common, "receivable_amount": 18550, "receivable_item_name": "到期款"},
+                {**common, "receivable_amount": 900, "payment_category": "已回款"},
+                {**common, "receivable_amount": 45000, "receivable_date": "2027-01-01"},
+                {**common, "receivable_amount": 50, "exception_type": "bad_debt"},
+            ]
+        )
+        deleted = model.create({**common, "receivable_amount": 700})
+        deleted.unlink()
+        project = self.env["zfmd.project.management"].search([("contract_id", "=", self.contract.id)])
+        cron = self.env.ref("zfmd_pm.ir_cron_zfmd_refresh_project_management")
+        cron.active = False
+        with patch.object(fields.Date, "context_today", return_value=fields.Date.to_date("2026-11-09")):
+            self.env["zfmd.project.management"]._restore_project_refresh_schedule()
+            self.assertEqual(project.actual_progress_receivable_amount, 0)
+        self.assertTrue(cron.active)
+        self.assertEqual(cron.interval_type, "hours")
+        for day in ("2026-11-10", "2026-11-11"):
+            with patch.object(fields.Date, "context_today", return_value=fields.Date.to_date(day)):
+                safe_eval(cron.code, {"model": self.env["zfmd.project.management"]}, mode="exec")
+                # 沿用现有口径：坏账若仍标为未回款，也计入进度款；不改变业务分类。
+                self.assertEqual(project.actual_progress_receivable_amount, 18600)
+        self.assertEqual(project.bad_debt_amount, 50)
+
+    def test_project_start_selected_contract_survives_site_fallback(self):
+        self._invoice_collision_contract()
+        draft = self.env["zfmd.project.start"].new({"contract_id": self.contract.id})
+        draft._onchange_contract_id()
+        draft._onchange_site_name()
+        self.assertEqual(draft.project_content, self.contract.project_content)
+        self.assertEqual(draft.sale_manager, self.contract.sale_manager)
