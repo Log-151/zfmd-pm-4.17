@@ -2,7 +2,6 @@ from unittest.mock import patch
 
 from odoo.exceptions import ValidationError
 from odoo.tests.common import Form, TransactionCase
-from odoo.tools.safe_eval import safe_eval
 
 from odoo import api, fields
 
@@ -1069,6 +1068,10 @@ class TestZfmdSync(TransactionCase):
         self.assertEqual(invoice.invoice_amount, 123)
         self.assertEqual(invoice.entry_state, "confirmed")
 
+    def test_installed_project_refresh_repeats_indefinitely(self):
+        cron = self.env.ref("zfmd_pm.ir_cron_zfmd_refresh_project_management")
+        self.assertEqual(cron.numbercall, -1)
+
     def test_project_due_refresh_clock_boundaries_without_ledger_edit(self):
         model = self.env["zfmd.receivable.plan"]
         due = fields.Date.to_date("2041-04-17")
@@ -1093,7 +1096,7 @@ class TestZfmdSync(TransactionCase):
         self.assertEqual(cron.interval_type, "hours")
         for day in ("2041-04-17", "2041-04-18"):
             with patch.object(fields.Date, "context_today", return_value=fields.Date.to_date(day)):
-                safe_eval(cron.code, {"model": self.env["zfmd.project.management"]}, mode="exec")
+                cron.method_direct_trigger()
                 # 沿用现有口径：坏账若仍标为未回款，也计入进度款；不改变业务分类。
                 self.assertEqual(project.actual_progress_receivable_amount, 371)
         self.assertEqual(project.bad_debt_amount, 50)
