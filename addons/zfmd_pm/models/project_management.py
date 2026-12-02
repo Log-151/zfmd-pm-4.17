@@ -195,6 +195,23 @@ class ZfmdProjectManagement(models.Model):
         self.env["zfmd.sync.engine"].refresh_projects(contract_numbers)
         return True
 
+    @api.model
+    def _restore_project_refresh_schedule(self):
+        """升级恢复日期驱动刷新；旧数据库的 noupdate 记录可能已停用。"""
+        cron = self.env.ref("zfmd_pm.ir_cron_zfmd_refresh_project_management")
+        cron.write(
+            {
+                "active": True,
+                "name": "ZFMD 项目管理每小时重算",
+                "interval_number": 1,
+                "interval_type": "hours",
+                "numbercall": -1,
+                "nextcall": fields.Datetime.now(),
+                "code": "model.with_context(tz='Asia/Shanghai').action_refresh_all_projects()",
+            }
+        )
+        self.with_context(tz="Asia/Shanghai").action_refresh_all_projects()
+
     def action_rebuild_projects_from_ledgers(self):
         result = self.env["zfmd.sync.engine"].rebuild_projects_from_ledgers()
         return {

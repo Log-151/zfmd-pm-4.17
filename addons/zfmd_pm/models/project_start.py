@@ -183,6 +183,9 @@ class ZfmdProjectStart(models.Model):
     @api.onchange("site_name")
     def _onchange_site_name(self):
         for record in self:
+            if record.contract_id:
+                record._onchange_contract_id()
+                continue
             site_name = (record.site_name or "").strip()
             if not site_name:
                 continue
